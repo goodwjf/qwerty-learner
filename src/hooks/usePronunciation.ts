@@ -3,6 +3,7 @@ import { pronunciationConfigAtom, pronunciationIsOpenAtom } from '@/store'
 import type { PronunciationType } from '@/typings'
 import { toEnglishAccent } from '@/utils/englishAccent'
 import { kanaReading } from '@/utils/kana'
+import { createLocalTtsPlayer, isLocalTtsSupported, preloadLocalWord } from '@/utils/localTts'
 import { toGermanSoundFile, toSpoken } from '@/utils/spokenWord'
 import { hasVoice, speakText, stopSpeaking, unlockVoice } from '@/utils/systemVoice'
 import { Howl } from 'howler'
@@ -167,6 +168,11 @@ export default function usePronunciationSound(
   const loopRef = useRef(loop)
   loopRef.current = loop
   const [isPlaying, setIsPlaying] = useState(false)
+  // 英文美音优先用本地 WASM TTS（Aria），失败回退有道；英音和其它语言仍走有道
+  const isLocal = type === 'us' && isLocalTtsSupported()
+  const localPlayer = useMemo(() => (isLocal ? createLocalTtsPlayer() : null), [isLocal])
+  const localPlayingRef = useRef(false)
+  const localSeqRef = useRef(0)
 
   const [rejectedSrc, setRejectedSrc] = useState('')
   const [failedSrc, setFailedSrc] = useState('')
@@ -236,9 +242,20 @@ export default function usePronunciationSound(
     if (!hasFound) onStopped()
   })
 
+  // 本地 TTS：换词 / 卸载 / 切换口音时停掉上一个词的播放
+  useEffect(() => {
+    if (!isLocal || !localPlayer) return
+    return () => {
+      localSeqRef.current += 1
+      localPlayingRef.current = false
+      localPlayer.stop()
+    }
+  }, [word, isLocal, localPlayer])
+
   // Every word gets its sound at once. Waiting for the first one to load would leave
   // the page silent when that request is slow or fails.
   useEffect(() => {
+    if (isLocal) return
     if (!src) return
 
     const isMissing = missingSounds.has(src) && getVoiceLocale(type) !== undefined
@@ -320,7 +337,7 @@ export default function usePronunciationSound(
     }
     // The settings are applied to the sound below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [src])
+  }, [src, isLocal])
 
   useEffect(() => {
     if (!getVoiceLocale(type)) return
@@ -334,14 +351,46 @@ export default function usePronunciationSound(
   }, [pronunciationConfig.volume, pronunciationConfig.rate, sound])
 
   const play = useCallback(() => {
+    if (isLocal) {
+      if (!localPlayer) return
+      const { volume, rate } = latestRef.current
+      const mySeq = ++localSeqRef.current
+      localPlayingRef.current = true
+      setFailedSrc('')
+      setIsPlaying(true)
+      void localPlayer.play(word, { volume, rate, fallbackSrc: src }).then((result) => {
+        if (mySeq !== localSeqRef.current) return
+        localPlayingRef.current = false
+        if (result === 'played') {
+          if (loopRef.current) {
+            play()
+            return
+          }
+          setIsPlaying(false)
+        } else if (result === 'cancelled') {
+          setIsPlaying(false)
+        } else {
+          setIsPlaying(false)
+          setFailedSrc(src)
+        }
+      })
+      return
+    }
     if (!sound) return
     if (missingSoundRef.current === sound) return speak()
     // Howler would wait by itself, and then nothing could take it back when a break begins.
     isWantedRef.current = isUnwantedRef.current || !isReadyToPlay(sound)
     if (!isWantedRef.current) playNow(sound)
-  }, [sound, speak])
+  }, [sound, speak, isLocal, localPlayer, word, src])
 
   const stop = useCallback(() => {
+    if (isLocal) {
+      localSeqRef.current += 1
+      localPlayingRef.current = false
+      localPlayer?.stop()
+      setIsPlaying(false)
+      return
+    }
     isWantedRef.current = false
     stopVoice()
     if (!sound) return
@@ -349,7 +398,7 @@ export default function usePronunciationSound(
     if (sound.state() === 'unloaded') return
     isUnwantedRef.current = isAboutToPlay(sound)
     if (!isUnwantedRef.current && sound.playing()) sound.stop()
-  }, [sound, stopVoice])
+  }, [sound, stopVoice, isLocal, localPlayer])
 
   useEffect(() => {
     if (isPaused) stop()
@@ -357,29 +406,57 @@ export default function usePronunciationSound(
 
   /** When the practice begins or goes on. The user may have asked for the word just before, and a second reading would echo it. */
   const playUnlessPlaying = useCallback(() => {
+    if (isLocal) {
+      if (!localPlayingRef.current) play()
+      return
+    }
     if (readingRef.current) return
     if (isUnwantedRef.current || !sound?.playing()) play()
-  }, [sound, play])
+  }, [sound, play, isLocal])
 
   /**
    * Reads the word once more, for a mistake. A reading that is still going on, or still loading, is not cut off:
    * several mistakes in a row would only play the beginning again and again. Returns whether it has been read.
    */
   const playAgain = useCallback(() => {
+    if (isLocal) {
+      if (localPlayingRef.current) return false
+      play()
+      return true
+    }
     if (!sound) return false
     if (missingSoundRef.current === sound ? readingRef.current : sound.state() !== 'loaded' || sound.playing()) return false
     play()
     return true
-  }, [sound, play])
+  }, [sound, play, isLocal])
 
-  const isLoaded = useCallback(() => sound !== null && (missingSoundRef.current === sound || sound.state() === 'loaded'), [sound])
+  const isLoaded = useCallback(
+    () => (isLocal ? true : sound !== null && (missingSoundRef.current === sound || sound.state() === 'loaded')),
+    [sound, isLocal],
+  )
 
   const hasFailed = src !== '' && failedSrc === src
   // Howler does not load a failed file again when it is played.
-  const reload = useCallback(() => (sounds.replaced ? startAgain(sounds.replaced) : sound?.load()), [sound, sounds, startAgain])
+  const reload = useCallback(() => {
+    if (isLocal) {
+      setFailedSrc('')
+      return
+    }
+    return sounds.replaced ? startAgain(sounds.replaced) : sound?.load()
+  }, [sound, sounds, startAgain, isLocal])
 
   /** `play` does nothing before the sound is there, which is one render after it is asked for. */
-  return { play, playUnlessPlaying, playAgain, stop, isPlaying, isLoaded, hasFailed, reload, isReady: sound !== null }
+  return {
+    play,
+    playUnlessPlaying,
+    playAgain,
+    stop,
+    isPlaying,
+    isLoaded,
+    hasFailed,
+    reload,
+    isReady: isLocal ? true : sound !== null,
+  }
 }
 
 /**
@@ -391,6 +468,7 @@ export default function usePronunciationSound(
 export function usePreloadPronunciationSound(word: string | undefined, notation: string | undefined, isTyping: boolean) {
   const pronunciationConfig = useAtomValue(pronunciationConfigAtom)
   const isOpen = useAtomValue(pronunciationIsOpenAtom)
+  const isLocal = pronunciationConfig.type === 'us' && isLocalTtsSupported()
   const src = word && isOpen ? generateWordSoundSrc(word, pronunciationConfig.type, notation) : ''
   const getSounds = useStableCallback(() => {
     const sounds = chooseSounds(word ?? '', pronunciationConfig.type, notation)
@@ -400,9 +478,14 @@ export function usePreloadPronunciationSound(word: string | undefined, notation:
 
   // When the word changes, the word itself takes its sound first: effects of children run before this one.
   useEffect(() => {
+    if (isLocal) {
+      discardPreloadedSound()
+      if (word && isOpen && isTyping) preloadLocalWord(word)
+      return
+    }
     if (!src) discardPreloadedSound()
     else if (isTyping) preloadSound(getSounds(), getVoiceLocale(pronunciationConfig.type) !== undefined)
-  }, [src, isTyping, pronunciationConfig.type, getSounds])
+  }, [src, isTyping, pronunciationConfig.type, getSounds, isLocal, word, isOpen])
 
   useEffect(() => discardPreloadedSound, [])
 }
