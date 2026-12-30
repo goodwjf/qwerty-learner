@@ -168,8 +168,8 @@ export default function usePronunciationSound(
   const loopRef = useRef(loop)
   loopRef.current = loop
   const [isPlaying, setIsPlaying] = useState(false)
-  // 英文美音优先用本地 WASM TTS（Aria），失败回退有道；英音和其它语言仍走有道
-  const isLocal = type === 'us' && isLocalTtsSupported()
+  // 英文（美音 Aria / 英音 Bryony）统一用本地 WASM TTS，失败回退有道；其它语言仍走有道/系统语音
+  const isLocal = (type === 'us' || type === 'uk') && isLocalTtsSupported()
   const localPlayer = useMemo(() => (isLocal ? createLocalTtsPlayer() : null), [isLocal])
   const localPlayingRef = useRef(false)
   const localSeqRef = useRef(0)
@@ -358,7 +358,7 @@ export default function usePronunciationSound(
       localPlayingRef.current = true
       setFailedSrc('')
       setIsPlaying(true)
-      void localPlayer.play(word, { volume, rate, fallbackSrc: src }).then((result) => {
+      void localPlayer.play(word, { voice: type === 'uk' ? 'uk' : 'us', volume, rate, fallbackSrc: src }).then((result) => {
         if (mySeq !== localSeqRef.current) return
         localPlayingRef.current = false
         if (result === 'played') {
@@ -381,7 +381,7 @@ export default function usePronunciationSound(
     // Howler would wait by itself, and then nothing could take it back when a break begins.
     isWantedRef.current = isUnwantedRef.current || !isReadyToPlay(sound)
     if (!isWantedRef.current) playNow(sound)
-  }, [sound, speak, isLocal, localPlayer, word, src])
+  }, [sound, speak, isLocal, localPlayer, word, src, type])
 
   const stop = useCallback(() => {
     if (isLocal) {
@@ -468,7 +468,7 @@ export default function usePronunciationSound(
 export function usePreloadPronunciationSound(word: string | undefined, notation: string | undefined, isTyping: boolean) {
   const pronunciationConfig = useAtomValue(pronunciationConfigAtom)
   const isOpen = useAtomValue(pronunciationIsOpenAtom)
-  const isLocal = pronunciationConfig.type === 'us' && isLocalTtsSupported()
+  const isLocal = (pronunciationConfig.type === 'us' || pronunciationConfig.type === 'uk') && isLocalTtsSupported()
   const src = word && isOpen ? generateWordSoundSrc(word, pronunciationConfig.type, notation) : ''
   const getSounds = useStableCallback(() => {
     const sounds = chooseSounds(word ?? '', pronunciationConfig.type, notation)
@@ -480,7 +480,7 @@ export function usePreloadPronunciationSound(word: string | undefined, notation:
   useEffect(() => {
     if (isLocal) {
       discardPreloadedSound()
-      if (word && isOpen && isTyping) preloadLocalWord(word)
+      if (word && isOpen && isTyping) preloadLocalWord(word, pronunciationConfig.type === 'uk' ? 'uk' : 'us')
       return
     }
     if (!src) discardPreloadedSound()

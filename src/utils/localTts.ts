@@ -1,6 +1,8 @@
-/* 本地 WASM TTS（Paradee v3 Aria 美音）—— 用于英文单词发音，替代有道 dictvoice。
- * 资源在 public/local-tts/（来自 website-downloader 项目的 easy-english/local-tts.mjs + paradee/，Apache-2.0）。
- * 纯浏览器内合成，不联网；合成结果按词缓存，失败时回退到传入的音频地址（有道）。
+/* 本地 WASM TTS —— 英文发音统一走这里，替代有道 dictvoice / 系统语音。
+ * 美音：Paradee v3 Aria（public/local-tts/local-tts.mjs + paradee/）
+ * 英音：Bryony（public/local-tts/pv/ + voices/bryony-*.pdn.gz）
+ * 资源均来自 website-downloader 项目（Apache-2.0，见 public/local-tts/ 下 LICENSES）。
+ * 纯浏览器内合成，不联网；合成结果按 声音+文本 缓存，失败时回退到传入的音频地址（有道）。
  */
 
 type LocalTtsModule = {
@@ -9,10 +11,29 @@ type LocalTtsModule = {
   synth: (text: string, opts?: { speed?: number }) => Promise<Float32Array | null>
 }
 
+type PvVoice = {
+  synth: (text: string, opts?: { speed?: number }) => Promise<Float32Array | null>
+}
+
+type PvModule = {
+  loadParadee: (opts: {
+    model: Uint8Array
+    base: string
+    lexicon?: string
+    espeakUrl?: string
+    join?: { gapScale?: number; leadKeepS?: number }
+  }) => Promise<PvVoice>
+}
+
+export type LocalVoice = 'us' | 'uk'
+
 let modulePromise: Promise<LocalTtsModule | null> | null = null
+let pvPromise: Promise<PvVoice | null> | null = null
 let ctx: AudioContext | null = null
 const audioCache = new Map<string, Float32Array>()
 const MAX_CACHE = 200
+/** Bryony 的音量补偿（tts.mjs 里 gainDb: 0.1） */
+const PV_GAIN = Math.pow(10, 0.1 / 20)
 
 type AudioContextCtor = typeof AudioContext
 
@@ -38,6 +59,41 @@ function loadModule(): Promise<LocalTtsModule | null> {
   return modulePromise
 }
 
+function loadPvVoice(): Promise<PvVoice | null> {
+  if (pvPromise) return pvPromise
+  pvPromise = (async () => {
+    const base = new URL(`${import.meta.env.BASE_URL}local-tts/pv/`, document.baseURI).href
+    const mod = (await import(/* @vite-ignore */ new URL('pv.mjs', base).href)) as PvModule
+    const voiceUrl = new URL(`${import.meta.env.BASE_URL}local-tts/voices/bryony-78e91f50.pdn`, document.baseURI).href
+    const res = await fetch(voiceUrl)
+    if (!res.ok) return null
+    const ab = await res.arrayBuffer()
+    const tts = await mod.loadParadee({
+      model: new Uint8Array(ab),
+      base,
+      lexicon: 'full',
+      espeakUrl: './frontend/espeak.mjs',
+      join: { gapScale: 0.75, leadKeepS: 0.02 },
+    })
+    return {
+      synth: async (text: string, opts?: { speed?: number }) => {
+        const audio = await tts.synth(text, opts)
+        if (!audio || !audio.length) return null
+        const out = new Float32Array(audio.length)
+        for (let i = 0; i < audio.length; i++) {
+          const v = audio[i] * PV_GAIN
+          out[i] = v > 1 ? 1 : v < -1 ? -1 : v
+        }
+        return out
+      },
+    }
+  })().catch(() => {
+    pvPromise = null
+    return null
+  })
+  return pvPromise
+}
+
 function ensureCtx(): AudioContext | null {
   if (ctx) return ctx
   try {
@@ -59,18 +115,32 @@ export function primeLocalTts() {
     .catch(() => undefined)
 }
 
-async function getAudio(text: string): Promise<Float32Array | null> {
-  const hit = audioCache.get(text)
-  if (hit) {
-    audioCache.delete(text)
-    audioCache.set(text, hit)
-    return hit
-  }
+async function synthUs(text: string): Promise<Float32Array | null> {
   const mod = await loadModule()
   if (!mod) return null
-  const audio = await mod.synth(text, { speed: 1 })
+  return mod.synth(text, { speed: 1 }).catch(() => null)
+}
+
+async function synthUk(text: string): Promise<Float32Array | null> {
+  const pv = await loadPvVoice()
+  if (!pv) return null
+  return pv.synth(text, { speed: 1 }).catch(() => null)
+}
+
+async function getAudio(text: string, voice: LocalVoice): Promise<Float32Array | null> {
+  const key = `${voice}:${text}`
+  const hit = audioCache.get(key)
+  if (hit) {
+    audioCache.delete(key)
+    audioCache.set(key, hit)
+    return hit
+  }
+  let audio: Float32Array | null = null
+  if (voice === 'uk') audio = await synthUk(text)
+  // 英音未就绪 / 失败时退回美音 Aria，仍然用本地 TTS
+  if (!audio) audio = await synthUs(text)
   if (!audio || !audio.length) return null
-  audioCache.set(text, audio)
+  audioCache.set(key, audio)
   if (audioCache.size > MAX_CACHE) {
     const first = audioCache.keys().next()
     if (!first.done) audioCache.delete(first.value)
@@ -78,13 +148,15 @@ async function getAudio(text: string): Promise<Float32Array | null> {
   return audio
 }
 
-export function preloadLocalWord(text: string) {
+export function preloadLocalWord(text: string, voice: LocalVoice = 'us') {
   if (!isLocalTtsSupported() || !text) return
   primeLocalTts()
-  if (!audioCache.has(text)) void getAudio(text).catch(() => undefined)
+  const key = `${voice}:${text}`
+  if (!audioCache.has(key)) void getAudio(text, voice).catch(() => undefined)
 }
 
 export type LocalPlayOptions = {
+  voice?: LocalVoice
   volume?: number
   rate?: number
   /** 本地合成失败时回退的音频地址（有道 dictvoice） */
@@ -143,7 +215,7 @@ export function createLocalTtsPlayer() {
     const c = ensureCtx()
     if (!c) return fallback()
     if (c.state === 'suspended') c.resume().catch(() => undefined)
-    return getAudio(str)
+    return getAudio(str, opts.voice ?? 'us')
       .then((audio) => {
         if (mySeq !== seq) return 'cancelled' as LocalPlayResult
         if (!audio || !audio.length) return fallback()

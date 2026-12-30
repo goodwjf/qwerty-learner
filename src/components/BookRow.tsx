@@ -6,6 +6,7 @@ import { generateWordSoundSrc, prepareVoice, speakWord } from '@/hooks/usePronun
 import { LANG_PRON_MAP } from '@/resources/soundResource'
 import { pronunciationConfigAtom } from '@/store'
 import type { LanguageType } from '@/typings'
+import { createLocalTtsPlayer, isLocalTtsSupported } from '@/utils/localTts'
 import { stopSpeaking } from '@/utils/systemVoice'
 import { getPlainWord } from '@/utils/writtenWord'
 import { useAtomValue } from 'jotai'
@@ -34,6 +35,7 @@ type BookRowProps = {
 
 // Shared by all rows, so a new word stops the one still playing.
 let audio: HTMLAudioElement | undefined
+const localPlayer = createLocalTtsPlayer()
 
 /** Plays the first of the sounds that the service has. Safari lets only the element that a click has started play another one later. */
 function playFirst(player: HTMLAudioElement, [src, ...others]: string[], rate: number, speak: () => boolean) {
@@ -60,16 +62,27 @@ export default function BookRow({ word, notation, sound, meaning, note, value, o
     // The setting follows the dictionary in practice, which can be another language.
     const { pronunciation, defaultPronIndex } = LANG_PRON_MAP[sound.language]
     const pron = pronunciation.some((item) => item.pron === type) ? type : pronunciation[defaultPronIndex].pron
-    // Youdao has らけっと but not ラケット.
-    const sources = [generateWordSoundSrc(sound.text, pron, sound.notation), generateWordSoundSrc(sound.text, pron)]
-    const found = Array.from(new Set(sources)).filter(Boolean)
-    if (found.length === 0) return
-    audio?.pause()
-    stopSpeaking()
-    prepareVoice(pron)
-    audio = new Audio()
-    audio.volume = volume
-    playFirst(audio, found, rate, () => speakWord(sound.text, pron, { volume, rate }))
+    const playYoudao = () => {
+      // Youdao has らけっと but not ラケット.
+      const sources = [generateWordSoundSrc(sound.text, pron, sound.notation), generateWordSoundSrc(sound.text, pron)]
+      const found = Array.from(new Set(sources)).filter(Boolean)
+      if (found.length === 0) return
+      audio?.pause()
+      stopSpeaking()
+      prepareVoice(pron)
+      audio = new Audio()
+      audio.volume = volume
+      playFirst(audio, found, rate, () => speakWord(sound.text, pron, { volume, rate }))
+    }
+    if ((pron === 'us' || pron === 'uk') && isLocalTtsSupported()) {
+      audio?.pause()
+      stopSpeaking()
+      void localPlayer.play(sound.text, { voice: pron, volume, rate }).then((result) => {
+        if (result === 'failed') playYoudao()
+      })
+      return
+    }
+    playYoudao()
   }
 
   const { language } = sound

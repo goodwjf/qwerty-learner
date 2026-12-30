@@ -1,5 +1,6 @@
 import { pronunciationConfigAtom } from '@/store'
 import { sentenceConfigAtom } from '@/store/sentenceAtom'
+import { isLocalTtsSupported, preloadLocalWord } from '@/utils/localTts'
 import { readSentence, readWord, setIsWordChosen, stopReading, stopSentence, unloadSounds } from '@/utils/sentenceVoice'
 import { preloadWords, unlockWordSounds } from '@/utils/wordSounds'
 import { useAtomValue } from 'jotai'
@@ -89,7 +90,10 @@ export function useReadAloud(): ReadAloud {
         pendingRef.current = undefined
         stopReading()
       },
-      preload: (text) => preloadWords(text, configRef.current.isBritish),
+      preload: (text) => {
+        if (isLocalTtsSupported()) preloadLocalWord(text, configRef.current.isBritish ? 'uk' : 'us')
+        else preloadWords(text, configRef.current.isBritish)
+      },
     }),
     [read],
   )

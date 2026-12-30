@@ -1,3 +1,4 @@
+import { createLocalTtsPlayer, isLocalTtsSupported } from './localTts'
 import { hasVoice, speakText, stopSpeaking } from './systemVoice'
 import { hasLoadedWords, playText, playWord, preloadWords, stopWord, unloadWords } from './wordSounds'
 
@@ -24,6 +25,10 @@ let isWordChosen = false
 /** For the sentence that still waits for a voice. */
 let onNoVoiceYet: (() => void) | undefined
 const listeners = new Set<() => void>()
+
+/** 本地 WASM TTS：整句朗读与逐词朗读各用一个播放器 */
+const localSentencePlayer = createLocalTtsPlayer()
+const localWordPlayer = createLocalTtsPlayer()
 
 function setMode(next: VoiceMode) {
   if (mode === next) return
@@ -65,11 +70,13 @@ export function setIsWordChosen(isChosen: boolean) {
 /** Stops a sentence. A single word is over soon. */
 export function stopSentence() {
   onNoVoiceYet = undefined
+  localSentencePlayer.stop()
   stopSpeaking()
 }
 
 export function stopReading() {
   stopSentence()
+  localWordPlayer.stop()
   stopWord()
 }
 
@@ -82,6 +89,26 @@ export function unloadSounds() {
 /** Reads a sentence, instead of the one before. `onNoVoice` is called when it has to be read word by word. */
 export function readSentence(text: string, options: ReadOptions, onNoVoice: () => void) {
   stopSentence()
+  // 英文句子优先用本地 WASM TTS（美音 Aria / 英音 Bryony），不再用系统语音或逐词有道音频
+  if (isLocalTtsSupported()) {
+    localWordPlayer.stop()
+    void localSentencePlayer
+      .play(text, {
+        voice: options.isBritish ? 'uk' : 'us',
+        volume: options.volume,
+        rate: options.rate,
+      })
+      .then((result) => {
+        if (result === 'played') {
+          setMode('sentences')
+          options.onEnd?.()
+        } else if (result === 'failed') {
+          setMode('words')
+          onNoVoice()
+        }
+      })
+    return
+  }
   const canRetry = hasVoice('en-US') === true && (failedAt === undefined || Date.now() - failedAt > RETRY_AFTER)
   if (isWordChosen || (isByWord() && !canRetry)) return onNoVoice()
   stopWord()
@@ -120,6 +147,25 @@ export function readText(text: string, options: Omit<ReadOptions, 'onEnd'>, onEn
 /** Reads one word of a sentence, unless sentences are read as a whole. */
 export function readWord(word: string, options: ReadOptions) {
   if (!isByWord()) return
+  if (isLocalTtsSupported()) {
+    stopWord()
+    void localWordPlayer
+      .play(word, {
+        voice: options.isBritish ? 'uk' : 'us',
+        volume: options.volume,
+        rate: options.rate,
+      })
+      .then((result) => {
+        if (result === 'played') {
+          missedCount = 0
+          setMode('words')
+        } else if (result === 'failed') {
+          missedCount += 1
+          if (missedCount >= 2 || !navigator.onLine) setMode('unavailable')
+        }
+      })
+    return
+  }
   playWord(word, options, (hasSound) => {
     missedCount = hasSound ? 0 : missedCount + 1
     if (hasSound) setMode('words')
